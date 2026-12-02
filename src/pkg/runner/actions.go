@@ -55,11 +55,23 @@ func (r *Runner) performAction(action types.Action, withs map[string]string, inp
 		if err := validateActionableTaskCall(referencedTask.Name, referencedTask.Inputs, action.With); err != nil {
 			return err
 		}
+		// Capture env written on the called task before the with loop below
+		// replaces those slices. Task references forward this env, not INPUT_*.
+		writtenEnv := make([][]string, len(referencedTask.Actions))
+		for i, a := range referencedTask.Actions {
+			if a.BaseAction != nil {
+				writtenEnv[i] = a.Env
+			}
+		}
 		for _, a := range referencedTask.Actions {
 			a.Env = utils.MergeEnv(withEnv, a.Env)
 		}
 
-		if err := r.executeTask(referencedTask, action.With); err != nil {
+		var inheritedEnv []string
+		if action.BaseAction != nil {
+			inheritedEnv = action.Env
+		}
+		if err := r.executeTask(referencedTask, action.With, inheritedEnv, writtenEnv); err != nil {
 			return err
 		}
 	} else {

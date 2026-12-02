@@ -81,7 +81,7 @@ func Run(tasksFile types.TasksFile, taskName string, setVariables map[string]str
 		return err
 	}
 
-	err = runner.executeTask(task, withInputs)
+	err = runner.executeTask(task, withInputs, nil, nil)
 	return err
 }
 
@@ -267,7 +267,23 @@ func (r *Runner) getTask(taskName string) (types.Task, error) {
 	return types.Task{}, fmt.Errorf("task name %s not found", taskName)
 }
 
-func (r *Runner) executeTask(task types.Task, withs map[string]string) error {
+// shallowCopyAction copies the action struct. Merging env then replaces the
+// copy's slice. The with: loop in performAction still writes with-derived
+// entries back onto the shared task.
+func shallowCopyAction(action types.Action) types.Action {
+	if action.BaseAction == nil {
+		return action
+	}
+	base := *action.BaseAction
+	action.BaseAction = &base
+	return action
+}
+
+// executeTask runs task. inheritedEnv is env from outer task: actions.
+// writtenEnv is the env that was on each action before performAction's with
+// loop, when this task was entered that way. Nil means the actions still hold
+// the env from the task file.
+func (r *Runner) executeTask(task types.Task, withs map[string]string, inheritedEnv []string, writtenEnv [][]string) error {
 	if r.currStackSize > config.MaxStack {
 		return fmt.Errorf("task looping exceeded max configured task stack of %d", config.MaxStack)
 	}
@@ -299,8 +315,26 @@ func (r *Runner) executeTask(task types.Task, withs map[string]string) error {
 		r.envFilePath = task.EnvPath
 	}
 
-	for _, action := range task.Actions {
-		action.Env = utils.MergeEnv(action.Env, env)
+	for i, action := range task.Actions {
+		action = shallowCopyAction(action)
+		if action.BaseAction == nil {
+			action.BaseAction = &types.BaseAction[variables.ExtraVariableInfo]{}
+		}
+		if action.TaskReference != "" {
+			// Forward env written on this task: action, plus env inherited from
+			// outer task: actions. The action's own env wins. Do not forward
+			// with: values or input defaults; those stay on commands.
+			userEnv := action.Env
+			if writtenEnv != nil && i < len(writtenEnv) {
+				userEnv = writtenEnv[i]
+			}
+			action.Env = utils.MergeEnv(userEnv, inheritedEnv)
+		} else {
+			// Commands see inherited env under withs and input defaults.
+			// Env on the command wins over both. A task: call's with loop has
+			// already applied with values onto this action when that loop ran.
+			action.Env = utils.MergeEnv(action.Env, utils.MergeEnv(env, inheritedEnv))
+		}
 		if err := r.performAction(action, withs, task.Inputs); err != nil {
 			return err
 		}
