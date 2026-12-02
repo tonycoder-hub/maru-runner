@@ -59,7 +59,12 @@ func (r *Runner) performAction(action types.Action, withs map[string]string, inp
 			a.Env = utils.MergeEnv(withEnv, a.Env)
 		}
 
-		if err := r.executeTask(referencedTask, action.With); err != nil {
+		// env on this task: action applies to the called task and to nested task: calls.
+		var inheritedEnv []string
+		if action.BaseAction != nil {
+			inheritedEnv = action.Env
+		}
+		if err := r.executeTask(referencedTask, action.With, inheritedEnv); err != nil {
 			return err
 		}
 	} else {

@@ -4,6 +4,9 @@
 package runner
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -579,4 +582,170 @@ func TestRunner_GetBaseActionCfg(t *testing.T) {
 		})
 	}
 
+}
+
+// writeMaruReproCmd writes ${MARU_REPRO:-<unset>} to path.
+func writeMaruReproCmd(path string) string {
+	return fmt.Sprintf("printf '%%s' \"${MARU_REPRO:-<unset>}\" > %q", path)
+}
+
+func TestTaskActionEnvReachesCalledTask(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.txt")
+	tasks := types.TasksFile{
+		Tasks: []types.Task{
+			{
+				Name: "parent",
+				Actions: []types.Action{
+					{
+						TaskReference: "child",
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Env: []string{"MARU_REPRO=from-parent"},
+						},
+					},
+				},
+			},
+			{
+				Name: "child",
+				Actions: []types.Action{
+					{
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Cmd: writeMaruReproCmd(out),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.NoError(t, Run(tasks, "parent", nil, nil, false, nil))
+	got, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Equal(t, "from-parent", string(got))
+}
+
+func TestTaskActionEnvDoesNotLeakToLaterCall(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls.txt")
+	// Extra capacity so an in-place append into the shared env slice is visible.
+	childEnv := make([]string, 1, 4)
+	childEnv[0] = "MARU_CHILD=from-child"
+	tasks := types.TasksFile{
+		Tasks: []types.Task{
+			{
+				Name: "parent",
+				Actions: []types.Action{
+					{
+						TaskReference: "child",
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Env: []string{"MARU_REPRO=from-parent"},
+						},
+					},
+					{
+						TaskReference: "child",
+						BaseAction:    &types.BaseAction[variables.ExtraVariableInfo]{},
+					},
+				},
+			},
+			{
+				Name: "child",
+				Actions: []types.Action{
+					{
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Env: childEnv,
+							Cmd: fmt.Sprintf("printf '%%s %%s\\n' \"${MARU_REPRO:-<unset>}\" \"${MARU_CHILD:-<unset>}\" >> %q", calls),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.NoError(t, Run(tasks, "parent", nil, nil, false, nil))
+	got, err := os.ReadFile(calls)
+	require.NoError(t, err)
+	require.Equal(t, "from-parent from-child\n<unset> from-child\n", string(got))
+	require.Equal(t, "MARU_CHILD=from-child", childEnv[0])
+	require.Equal(t, []string{"", "", ""}, childEnv[1:4])
+
+	// A later run of the same task definition must not see the earlier env.
+	direct := filepath.Join(dir, "direct.txt")
+	tasks.Tasks[1].Actions[0].Cmd = writeMaruReproCmd(direct)
+	require.NoError(t, Run(tasks, "child", nil, nil, false, nil))
+	got, err = os.ReadFile(direct)
+	require.NoError(t, err)
+	require.Equal(t, "<unset>", string(got))
+	require.Equal(t, "MARU_CHILD=from-child", childEnv[0])
+	require.Equal(t, []string{"", "", ""}, childEnv[1:4])
+}
+
+func TestTaskActionEnvNestedAndChildPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "nested.txt")
+	precedence := filepath.Join(dir, "precedence.txt")
+	tasks := types.TasksFile{
+		Tasks: []types.Task{
+			{
+				Name: "parent",
+				Actions: []types.Action{
+					{
+						TaskReference: "mid",
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Env: []string{"MARU_REPRO=from-parent", "MARU_ONLY_PARENT=from-parent"},
+						},
+					},
+				},
+			},
+			{
+				Name: "mid",
+				Actions: []types.Action{
+					{
+						TaskReference: "child",
+						BaseAction:    &types.BaseAction[variables.ExtraVariableInfo]{},
+					},
+				},
+			},
+			{
+				Name: "child",
+				Actions: []types.Action{
+					{
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Cmd: fmt.Sprintf("printf '%%s %%s' \"${MARU_REPRO:-<unset>}\" \"${MARU_ONLY_PARENT:-<unset>}\" > %q", nested),
+						},
+					},
+				},
+			},
+			{
+				Name: "parent-precedence",
+				Actions: []types.Action{
+					{
+						TaskReference: "child-precedence",
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Env: []string{"MARU_REPRO=from-parent", "MARU_ONLY_PARENT=from-parent"},
+						},
+					},
+				},
+			},
+			{
+				Name: "child-precedence",
+				Actions: []types.Action{
+					{
+						BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
+							Env: []string{"MARU_REPRO=from-child"},
+							Cmd: fmt.Sprintf("printf '%%s %%s' \"${MARU_REPRO:-<unset>}\" \"${MARU_ONLY_PARENT:-<unset>}\" > %q", precedence),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.NoError(t, Run(tasks, "parent", nil, nil, false, nil))
+	got, err := os.ReadFile(nested)
+	require.NoError(t, err)
+	require.Equal(t, "from-parent from-parent", string(got))
+
+	require.NoError(t, Run(tasks, "parent-precedence", nil, nil, false, nil))
+	got, err = os.ReadFile(precedence)
+	require.NoError(t, err)
+	require.Equal(t, "from-child from-parent", string(got))
 }

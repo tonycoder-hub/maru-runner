@@ -81,7 +81,7 @@ func Run(tasksFile types.TasksFile, taskName string, setVariables map[string]str
 		return err
 	}
 
-	err = runner.executeTask(task, withInputs)
+	err = runner.executeTask(task, withInputs, nil)
 	return err
 }
 
@@ -267,7 +267,24 @@ func (r *Runner) getTask(taskName string) (types.Task, error) {
 	return types.Task{}, fmt.Errorf("task name %s not found", taskName)
 }
 
-func (r *Runner) executeTask(task types.Task, withs map[string]string) error {
+// cloneAction copies an action so env merged for this invocation is not written
+// back onto a task definition shared with later calls. Action holds *BaseAction,
+// and tasks loaded into the runner share that pointer.
+func cloneAction(action types.Action) types.Action {
+	if action.BaseAction == nil {
+		return action
+	}
+	base := *action.BaseAction
+	if base.Env != nil {
+		copied := make([]string, len(base.Env))
+		copy(copied, base.Env)
+		base.Env = copied
+	}
+	action.BaseAction = &base
+	return action
+}
+
+func (r *Runner) executeTask(task types.Task, withs map[string]string, inheritedEnv []string) error {
 	if r.currStackSize > config.MaxStack {
 		return fmt.Errorf("task looping exceeded max configured task stack of %d", config.MaxStack)
 	}
@@ -299,8 +316,20 @@ func (r *Runner) executeTask(task types.Task, withs map[string]string) error {
 		r.envFilePath = task.EnvPath
 	}
 
+	// Copy before combining. inheritedEnv may alias a shared action env slice,
+	// and append would write into that backing array.
+	// Precedence for one key, lowest to highest: env inherited from the calling
+	// task: action, then withs and input defaults, then the child action's own env.
+	callEnv := make([]string, 0, len(inheritedEnv)+len(env))
+	callEnv = append(callEnv, inheritedEnv...)
+	callEnv = append(callEnv, env...)
+
 	for _, action := range task.Actions {
-		action.Env = utils.MergeEnv(action.Env, env)
+		action = cloneAction(action)
+		if action.BaseAction == nil {
+			action.BaseAction = &types.BaseAction[variables.ExtraVariableInfo]{}
+		}
+		action.Env = utils.MergeEnv(action.Env, callEnv)
 		if err := r.performAction(action, withs, task.Inputs); err != nil {
 			return err
 		}
